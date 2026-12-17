@@ -1,0 +1,186 @@
+//go:build darwin
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestClassify(t *testing.T) {
+	for _, tc := range []struct {
+		args                      string
+		interactive, cd, conflict bool
+	}{
+		{"", true, false, false}, {"resume --last", true, false, false}, {"fork -C /tmp", true, true, false},
+		{"-c exec resume --cd=/tmp", true, true, false}, {"-m model exec --remote foo", false, false, false},
+		{"--help", false, false, false}, {"-- --remote", true, false, false}, {"app-server daemon start", false, false, false},
+		{"--no-daemon", false, false, true}, {"resume --remote=unix://", false, false, true}, {"-C", false, false, true},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			interactive, cd, err := classify(strings.Fields(tc.args))
+			if interactive != tc.interactive || cd != tc.cd || (err != nil) != tc.conflict {
+				t.Fatalf("got %v %v %v", interactive, cd, err)
+			}
+		})
+	}
+}
+
+func TestServerArgs(t *testing.T) {
+	for args, want := range map[string]bool{
+		"-c features.code_mode_host=true app-server --analytics-default-enabled -c foo=true": true,
+		"app-server --startup-client-info {}":                                                true, "app-server --print-startup-config": false,
+		"app-server daemon version": false, "app-server --listen=unix://": false,
+		"app-server --stdio": false, "--version": false, "-c app-server": false,
+	} {
+		if serverArgs(strings.Fields(args)) != want {
+			t.Errorf("wrong routing for %s", args)
+		}
+	}
+}
+
+func TestSocketPermissions(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "codexx-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "s")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	link := filepath.Join(dir, "link")
+	must(t, os.Symlink(sock, link))
+	must(t, os.Chmod(sock, 0600))
+	must(t, checkSocket(link))
+	must(t, os.Chmod(sock, 0666))
+	if checkSocket(link) == nil {
+		t.Fatal("accepted public socket")
+	}
+	must(t, os.Chmod(sock, 0600))
+	must(t, os.Chmod(dir, 0755))
+	if checkSocket(link) == nil {
+		t.Fatal("accepted public directory")
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Exercise both sides against the bundled CLI without launching the GUI,
+// authenticating, starting a turn or touching the user's Codex home.
+func TestNative(t *testing.T) {
+	if os.Getenv("CODEXX_TEST_NATIVE") != "1" {
+		t.Skip("set CODEXX_TEST_NATIVE=1 to test the installed Desktop CLI")
+	}
+	_, cli, err := desktop()
+	must(t, err)
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	must(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("model_provider='stub'\nmodel='gpt-5'\n[model_providers.stub]\nname='stub'\nbase_url='http://127.0.0.1:1/v1'\n"), 0600))
+	defer os.Remove(root())
+	bin := filepath.Join(t.TempDir(), "codexx")
+	must(t, exec.Command("go", "build", "-o", bin, ".").Run())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-c", "features.code_mode_host=true", "app-server")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "CODEXX_DESKTOP_CLI=" + cli}
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	must(t, err)
+	out, err := cmd.StdoutPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	defer func() {
+		in.Close()
+		must(t, cmd.Wait())
+		if _, err := discover(); !errors.Is(err, offline) {
+			t.Errorf("cleanup failed: %v", err)
+		}
+	}()
+	enc, dec := json.NewEncoder(in), json.NewDecoder(out)
+	type msg = map[string]any
+	init := msg{"id": 1, "method": "initialize", "params": msg{"clientInfo": msg{"name": "codexx_test", "version": "1"}, "capabilities": msg{"experimentalApi": true}}}
+	ready := msg{"method": "initialized"}
+	reply := func(read func(any) error, id float64) msg {
+		t.Helper()
+		for {
+			var m msg
+			must(t, read(&m))
+			if m["id"] == id {
+				if m["error"] != nil {
+					t.Fatal(m["error"])
+				}
+				return m["result"].(msg)
+			}
+		}
+	}
+	must(t, enc.Encode(init))
+	reply(dec.Decode, 1)
+	must(t, enc.Encode(ready))
+	path, err := discover()
+	must(t, err)
+	ws, err := connect(path)
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.SetReadDeadline(time.Now().Add(10*time.Second)))
+	must(t, ws.WriteJSON(init))
+	reply(ws.ReadJSON, 1)
+	must(t, ws.WriteJSON(ready))
+	must(t, ws.WriteJSON(msg{"id": 2, "method": "thread/start", "params": msg{"cwd": home}}))
+	id := reply(ws.ReadJSON, 2)["thread"].(msg)["id"].(string)
+	must(t, ws.WriteJSON(msg{"id": 3, "method": "thread/name/set", "params": msg{"threadId": id, "name": "codexx test"}}))
+	reply(ws.ReadJSON, 3)
+	must(t, enc.Encode(msg{"id": 4, "method": "thread/resume", "params": msg{"threadId": id, "excludeTurns": true}}))
+	if got := reply(dec.Decode, 4)["thread"].(msg)["id"]; got != id {
+		t.Fatalf("resumed %v instead of %v", got, id)
+	}
+}
+
+func TestRecursiveCLI(t *testing.T) {
+	self, err := os.Executable()
+	must(t, err)
+	link := filepath.Join(t.TempDir(), "codex")
+	must(t, os.Symlink(self, link))
+	if checkCLI(link) == nil {
+		t.Fatal("accepted a symlink to the wrapper")
+	}
+}
+
+func TestFreshHome(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "codexx-home-")
+	must(t, err)
+	defer os.RemoveAll(dir)
+	home := filepath.Join(dir, "new")
+	t.Setenv("CODEX_HOME", home)
+	before := root()
+	must(t, os.Mkdir(home, 0700))
+	if before != root() {
+		t.Fatal("creating CODEX_HOME changed the socket directory")
+	}
+}
+
+func TestDiscoveryRejectsUnsafeRoot(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	base := root()
+	must(t, os.Symlink(t.TempDir(), base))
+	defer os.Remove(base)
+	if _, err := discover(); err == nil || errors.Is(err, offline) {
+		t.Fatal("trusted a symlink as discovery root")
+	}
+}
