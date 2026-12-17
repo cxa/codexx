@@ -1,0 +1,46 @@
+name: Build macOS release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check release tag
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Cross-compile and checksum
+        run: |
+          go mod verify
+          export CGO_ENABLED=0 GOOS=darwin
+          go vet ./...
+          for arch in arm64 amd64; do
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$TAG" -o "$RUNNER_TEMP/codexx-darwin-$arch" .
+          done
+          cd "$RUNNER_TEMP"
+          sha256sum codexx-darwin-* | tee SHA256SUMS
+      - name: Attach binaries to the draft for manual review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" "$RUNNER_TEMP"/codexx-darwin-* "$RUNNER_TEMP/SHA256SUMS" --clobber
