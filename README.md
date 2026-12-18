@@ -47,7 +47,7 @@ Set `CODEXX_APP` to an alternate .app path before launch. Default search order i
 
 ## How it works
 
-On launch, macOS passes a process-scoped `CODEX_CLI_PATH` override to Desktop. For its long-lived app-server invocation, codexx runs the same `codex` executable found on the terminal's PATH with the original arguments plus a private Unix listener. It forwards Desktop's newline-delimited JSON over WebSocket and connects the terminal to that listener with `--remote unix://…`. The bridge checks the owner and permissions of the endpoint, including Codex's redirected sockets. Applications running as your user can access the endpoint. The bridge adds no TCP listener.
+On launch, macOS passes a process-scoped `CODEX_CLI_PATH` override to Desktop. For a long-lived app server, codexx hands Desktop's standard input and output to a separate relay. It then replaces itself with the official `codex` from the terminal's PATH using `exec`. This keeps Desktop's signed helper as the server's direct parent so the bundled `codex_app` tools can authenticate. The server receives Desktop's original arguments plus a private Unix listener. The relay forwards newline-delimited JSON over WebSocket, and the terminal connects to the same listener with `--remote unix://…`. The bridge checks the owner and permissions of the endpoint, including Codex's redirected sockets. Applications running as your user can access the endpoint. The bridge adds no TCP listener.
 
 Desktop retains control of account, tools and remote access. This project does not enable Remote Control or pair devices. Mobile access depends on your existing Desktop connection. Sessions held by a separate daemon must be released there before resuming through Desktop.
 

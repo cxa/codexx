@@ -176,29 +176,79 @@ func bridge(cli string, args []string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	sock := filepath.Join(dir, "app.sock")
-	child := exec.Command(cli, append(args, "--listen", "unix://"+sock)...)
-	child.Stdout, child.Stderr = os.Stderr, os.Stderr
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP, os.Interrupt)
-	defer cancel()
-	if err = child.Start(); err != nil {
+	// Desktop must remain the direct parent of the signed Codex server.
+	// Hand its stdio to a side process, then exec the server in this PID.
+	self, err := os.Executable()
+	if err != nil {
 		return err
 	}
-	done := make(chan struct{})
-	var childErr error
-	go func() { childErr = child.Wait(); close(done) }()
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		return err
+	}
+	defer null.Close()
+	control, ready, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+	defer ready.Close()
+	// The relay waits for EOF on exec. Pass the parent PID and the socket
+	// directory privately, never as user-supplied command-line arguments.
+	if _, err := fmt.Fprintln(ready, os.Getpid(), dir); err != nil {
+		return err
+	}
+	helper := exec.Command(self, "--codexx-relay")
+	helper.ExtraFiles = []*os.File{control}
+	helper.Stdin, helper.Stdout, helper.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := helper.Start(); err != nil {
+		return err
+	}
+	// Successful exec never returns. On failure the relay is still waiting
+	// for EOF, so it cannot mistake the launcher for the server.
 	defer func() {
-		select {
-		case <-done:
-			return
-		default:
-		}
-		child.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			child.Process.Kill()
-			<-done
+		helper.Process.Kill()
+		helper.Wait()
+	}()
+	if err := syscall.Dup2(int(null.Fd()), 0); err != nil {
+		return err
+	}
+	if err := syscall.Dup2(2, 1); err != nil {
+		return err
+	}
+	return replace(cli, append(args, "--listen", "unix://"+filepath.Join(dir, "app.sock")))
+}
+
+func runRelay() error {
+	control := os.NewFile(3, "bridge-control")
+	info, err := control.Stat()
+	if err != nil || info.Mode().Type() != os.ModeNamedPipe {
+		return errors.New("missing bridge control pipe")
+	}
+	data, err := io.ReadAll(io.LimitReader(control, 512))
+	control.Close()
+	if err != nil {
+		return err
+	}
+	var parent int
+	var dir string
+	if _, err := fmt.Sscan(string(data), &parent, &dir); err != nil ||
+		parent <= 1 || filepath.Dir(dir) != root() || !strings.HasPrefix(filepath.Base(dir), "server-") {
+		return errors.New("invalid bridge control message")
+	}
+	if err := private(dir, os.ModeDir); err != nil {
+		return err
+	}
+	sock := filepath.Join(dir, "app.sock")
+	defer os.Remove(dir)
+	defer os.Remove(sock)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP, os.Interrupt)
+	defer cancel()
+	// Only signal our own server. A dead parent reparents us to launchd.
+	defer func() {
+		if os.Getppid() == parent {
+			syscall.Kill(parent, syscall.SIGTERM)
 		}
 	}()
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -209,25 +259,20 @@ func bridge(cli string, args []string) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-done:
-			if ctx.Err() != nil {
-				return nil
-			}
-			// No input consumed yet. Preserve Desktop on incompatible CLI upgrades.
-			fmt.Fprintln(os.Stderr, "codexx: bridge unavailable, launching native server")
-			os.RemoveAll(dir)
-			return replace(cli, args)
 		case <-deadline.C:
 			return errors.New("Desktop server startup timed out")
 		case <-ticker.C:
+			if os.Getppid() != parent {
+				return nil
+			}
 			if err := checkSocket(sock); err != nil {
 				if os.IsNotExist(err) {
 					continue
 				}
 				return err
 			}
-			ws, e := connect(sock)
-			if e != nil {
+			ws, err := connect(sock)
+			if err != nil {
 				continue
 			}
 			defer ws.Close()
@@ -237,9 +282,10 @@ func bridge(cli string, args []string) error {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-done:
-				return childErr
 			case err := <-result:
+				if os.Getppid() != parent {
+					return nil
+				}
 				return err
 			}
 		}

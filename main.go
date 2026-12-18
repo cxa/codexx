@@ -50,6 +50,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "--codexx-relay" {
+		return runRelay()
+	}
 	auto := os.Getenv("CODEXX_AUTO_BRIDGE") == "1"
 	os.Unsetenv("CODEXX_AUTO_BRIDGE")
 	// Launch Services scopes these variables to the app. The actual backend

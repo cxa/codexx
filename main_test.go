@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +119,58 @@ func TestDesktopUsesTerminalCLI(t *testing.T) {
 	}
 }
 
+// A working WebSocket alone does not prove Desktop can authenticate app tools.
+// Even on early startup failure the CLI must have the PID Desktop launched.
+func TestDesktopServerExec(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	defer os.Remove(root())
+	bin := filepath.Join(home, "codexx")
+	must(t, exec.Command("go", "build", "-o", bin, ".").Run())
+	cli := filepath.Join(home, "codex")
+	must(t, os.WriteFile(cli, []byte(`#!/bin/sh
+echo "$$" > "$CODEX_HOME/pid"
+echo "server diagnostic"
+exit 42
+`), 0700))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "app-server")
+	cmd.Env = []string{"CODEX_HOME=" + home, "CODEXX_DESKTOP_CLI=" + cli}
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = 3 * time.Second
+	if err := cmd.Run(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 42 {
+		t.Fatalf("server exit: %v (%s)", err, stderr.String())
+	}
+	pid, err := os.ReadFile(filepath.Join(home, "pid"))
+	must(t, err)
+	if strings.TrimSpace(string(pid)) != strconv.Itoa(cmd.Process.Pid) {
+		t.Fatalf("server PID %s, expected %d", pid, cmd.Process.Pid)
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "server diagnostic") {
+		t.Fatalf("server output leaked into Desktop protocol: stdout %q stderr %q", stdout.String(), stderr.String())
+	}
+	checkRelayCleanup(t)
+}
+
+func checkRelayCleanup(t *testing.T) {
+	t.Helper()
+	// The relay can observe the server exit just after Desktop does.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		entries, err := os.ReadDir(root())
+		must(t, err)
+		if len(entries) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stale bridge entries: %v", entries)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // Exercise both sides against the terminal CLI without launching the GUI,
 // authenticating, starting a turn or touching the user's Codex home.
 func TestNative(t *testing.T) {
@@ -150,6 +203,7 @@ func TestNative(t *testing.T) {
 	defer func() {
 		in.Close()
 		must(t, cmd.Wait())
+		checkRelayCleanup(t)
 		if _, err := discover(); !errors.Is(err, offline) {
 			t.Errorf("cleanup failed: %v", err)
 		}
