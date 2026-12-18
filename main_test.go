@@ -81,11 +81,42 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// Exercise both sides against the bundled CLI without launching the GUI,
+func TestDesktopUsesTerminalCLI(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "ChatGPT.app")
+	bundled := filepath.Join(app, "Contents", "Resources", "codex")
+	must(t, os.MkdirAll(filepath.Dir(bundled), 0755))
+	must(t, os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), nil, 0644))
+	must(t, os.WriteFile(bundled, nil, 0755))
+	stable := filepath.Join(root, "codex")
+	must(t, os.WriteFile(stable, nil, 0755))
+	t.Setenv("CODEXX_APP", app)
+	t.Setenv("PATH", root)
+	got, cli, err := desktop()
+	must(t, err)
+	if got != app || cli != stable {
+		t.Fatalf("expected terminal CLI, got %s %s", got, cli)
+	}
+	// A later launch should follow PATH even if the previous CLI still exists.
+	next := filepath.Join(t.TempDir(), "codex")
+	must(t, os.WriteFile(next, nil, 0755))
+	t.Setenv("PATH", filepath.Dir(next))
+	_, cli, err = desktop()
+	must(t, err)
+	if cli != next {
+		t.Fatalf("expected updated CLI %s, got %s", next, cli)
+	}
+	must(t, os.Remove(next))
+	if _, _, err := desktop(); err == nil {
+		t.Fatal("silently fell back to bundled CLI")
+	}
+}
+
+// Exercise both sides against the terminal CLI without launching the GUI,
 // authenticating, starting a turn or touching the user's Codex home.
 func TestNative(t *testing.T) {
 	if os.Getenv("CODEXX_TEST_NATIVE") != "1" {
-		t.Skip("set CODEXX_TEST_NATIVE=1 to test the installed Desktop CLI")
+		t.Skip("set CODEXX_TEST_NATIVE=1 to test the installed Codex CLI")
 	}
 	_, cli, err := desktop()
 	must(t, err)
@@ -97,7 +128,9 @@ func TestNative(t *testing.T) {
 	must(t, exec.Command("go", "build", "-o", bin, ".").Run())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "-c", "features.code_mode_host=true", "app-server")
+	cmd := exec.CommandContext(ctx, bin, "-c", "features.code_mode_host=true", "app-server", "--analytics-default-enabled",
+		"-c", "features.statsig_gates=true", "-c", "features.secret_auth_storage=true",
+		"-c", "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true")
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "CODEXX_DESKTOP_CLI=" + cli}
 	cmd.Stderr = os.Stderr
@@ -131,7 +164,14 @@ func TestNative(t *testing.T) {
 		}
 	}
 	must(t, enc.Encode(init))
-	reply(dec.Decode, 1)
+	agent := reply(dec.Decode, 1)["userAgent"].(string)
+	output, err := exec.Command("codex", "--version").Output()
+	must(t, err)
+	want := strings.TrimPrefix(strings.TrimSpace(string(output)), "codex-cli ")
+	if !strings.Contains(agent, "/"+want+" ") {
+		t.Fatalf("backend %q does not match CLI %q", agent, want)
+	}
+	t.Logf("CLI %s, backend %s", want, agent)
 	must(t, enc.Encode(ready))
 	path, err := discover()
 	must(t, err)

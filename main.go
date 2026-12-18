@@ -184,6 +184,15 @@ func classify(args []string) (interactive, cd bool, err error) {
 }
 
 func desktop() (string, string, error) {
+	// Resolve codex in the terminal before crossing Launch Services. The GUI
+	// has a different PATH and its bundled server may be a prerelease.
+	cli, err := exec.LookPath("codex")
+	if err != nil {
+		return "", "", err
+	}
+	if err := checkCLI(cli); err != nil {
+		return "", "", err
+	}
 	apps := []string{"/Applications/ChatGPT.app", "/Applications/Codex.app"}
 	if path := os.Getenv("CODEXX_APP"); path != "" {
 		apps = []string{path}
@@ -193,14 +202,11 @@ func desktop() (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		for _, rel := range []string{"codex-cli/CodexCLI.app/Contents/MacOS/codex", "codex"} {
-			cli := filepath.Join(root, "Contents/Resources", rel)
-			if info, e := os.Stat(cli); e == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
-				return root, cli, nil
-			}
+		if info, err := os.Stat(filepath.Join(root, "Contents/Info.plist")); err == nil && info.Mode().IsRegular() {
+			return root, cli, nil
 		}
 	}
-	return "", "", errors.New("cannot find Desktop with a bundled Codex CLI; set CODEXX_APP")
+	return "", "", errors.New("cannot find Desktop; set CODEXX_APP")
 }
 
 func resolve(start bool) (string, error) {

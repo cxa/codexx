@@ -38,11 +38,11 @@ Set `CODEXX_APP` to an alternate .app path before launch. Default search order i
 
 ## How it works
 
-On launch, macOS passes a process-scoped `CODEX_CLI_PATH` override to Desktop. For its long-lived app-server invocation, codexx runs the bundled CLI with the original arguments plus a private Unix listener. It forwards Desktop's newline-delimited JSON over WebSocket and connects the terminal to that listener with `--remote unix://…`. The bridge checks the owner and permissions of the endpoint, including Codex's redirected sockets. Applications running as your user can access the endpoint. The bridge adds no TCP listener.
+On launch, macOS passes a process-scoped `CODEX_CLI_PATH` override to Desktop. For its long-lived app-server invocation, codexx runs the same `codex` executable found on the terminal's PATH with the original arguments plus a private Unix listener. It forwards Desktop's newline-delimited JSON over WebSocket and connects the terminal to that listener with `--remote unix://…`. The bridge checks the owner and permissions of the endpoint, including Codex's redirected sockets. Applications running as your user can access the endpoint. The bridge adds no TCP listener.
 
 Desktop retains control of account, tools and remote access. This project does not enable Remote Control or pair devices. Mobile access depends on your existing Desktop connection. Sessions held by a separate daemon must be released there before resuming through Desktop.
 
-This is an unofficial integration. Desktop updates may change its launcher or tool bindings. The native test covers the bundled server and a second client. It does not exercise GUI startup, Desktop-specific MCP tools, or a phone. Tested locally with CLI 0.178.0 and bundled 0.178.0-alpha.5.
+This is an unofficial integration. Desktop updates may change its launcher or tool bindings. The native test checks that the server reports the terminal CLI version and accepts a second client. It does not exercise GUI startup, Desktop-specific MCP tools, or a phone. Each new Desktop launch resolves `codex` from PATH, so routine CLI upgrades need no matching codexx release. After updating the CLI, fully quit Desktop and launch it through `codexx` again to pick up the new version.
 
 ## Tests
 
@@ -52,7 +52,7 @@ go vet ./...
 CODEXX_TEST_NATIVE=1 go test -count=1 -run TestNative
 ```
 
-The opt-in test starts the bundled server in a temporary home, creates a thread over the socket, resumes it from the Desktop side and checks cleanup. No GUI, account or model turn is required.
+The opt-in test starts the installed CLI's server in a temporary home, creates a thread over the socket, resumes it from the Desktop side and checks cleanup. No GUI, account or model turn is required.
 
 ## Credits
 
