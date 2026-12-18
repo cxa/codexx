@@ -36,6 +36,12 @@ func TestClassify(t *testing.T) {
 
 func TestServerArgs(t *testing.T) {
 	for args, want := range map[string]bool{
+		"app-server --plugin-mcp-launch-cwd plugin tool /tmp --mcp-launch-cwd node /bin/node /tmp --mcp-launch-cwd other /bin/other /tmp": true,
+		"app-server --mcp-launch-cwd node /bin/node":                                         false,
+		"app-server --mcp-launch-cwd node /bin/node /tmp --listen stdio://":                  false,
+		"app-server --startup-oauth":                                                         false,
+		"app-server --startup-sign-out":                                                      false,
+		"app-server --log-dir /tmp":                                                          true,
 		"-c features.code_mode_host=true app-server --analytics-default-enabled -c foo=true": true,
 		"app-server --startup-client-info {}":                                                true, "app-server --print-startup-config": false,
 		"app-server daemon version": false, "app-server --listen=unix://": false,
@@ -130,7 +136,9 @@ func TestNative(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-c", "features.code_mode_host=true", "app-server", "--analytics-default-enabled",
 		"-c", "features.statsig_gates=true", "-c", "features.secret_auth_storage=true",
-		"-c", "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true")
+		"-c", "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true",
+		"--plugin-mcp-launch-cwd", "test@local", "test", home,
+		"--mcp-launch-cwd", "test", "/usr/bin/true", home)
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "CODEXX_DESKTOP_CLI=" + cli}
 	cmd.Stderr = os.Stderr
@@ -222,5 +230,25 @@ func TestDiscoveryRejectsUnsafeRoot(t *testing.T) {
 	defer os.Remove(base)
 	if _, err := discover(); err == nil || errors.Is(err, offline) {
 		t.Fatal("trusted a symlink as discovery root")
+	}
+}
+
+// Finder is a running application in a normal graphical Mac session. Use
+// its registration to exercise the already-open branch without opening it.
+func TestAlreadyRunningDesktop(t *testing.T) {
+	app := "/System/Library/CoreServices/Finder.app"
+	if !desktopRunning(app) {
+		t.Skip("requires a running Finder")
+	}
+	t.Setenv("CODEXX_APP", app)
+	t.Setenv("CODEX_HOME", t.TempDir())
+	dir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0700))
+	t.Setenv("PATH", dir)
+	if _, err := resolve(false); !errors.Is(err, unbridged) {
+		t.Fatalf("unexpected probe result: %v", err)
+	}
+	if _, err := waitForBridge(0, unbridged); !errors.Is(err, unbridged) {
+		t.Fatalf("unexpected timeout result: %v", err)
 	}
 }

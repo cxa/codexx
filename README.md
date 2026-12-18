@@ -26,13 +26,22 @@ codexx resume "$THREAD_ID"
 codexx bridge status
 ```
 
-To start Desktop without a terminal session, run `codexx bridge start`. Opening Desktop normally after quitting it starts an unbridged instance. To return to ordinary operation, quit the bridged app and reopen it normally. No login item, shell alias, app bundle patch or global environment override is installed.
+## Automatic Desktop sharing
+
+Run `codexx bridge enable` once to use the bridge when Desktop opens from the Dock or Spotlight. For a terminal-free launch, run `codexx bridge start`. A running app cannot inherit new variables. After setup, finish active work and quit Desktop fully once. Start it again from the Dock or run `codexx`. Check the result with `codexx bridge status`.
+
+Registration sets `CODEX_CLI_PATH` in the current macOS GUI login session. Other GUI apps that read this variable can see it too. A per-user LaunchAgent restores it once at login. The agent does not start Desktop or enable Remote Control. An app that opens before the agent runs may need a restart. A conflicting override is left alone.
+
+- The agent lives at `~/Library/LaunchAgents/com.github.cxa.codexx.plist`.
+- The launcher lives at `~/Library/Application Support/codexx/desktop-cli`. It records absolute paths to both executables. Re-run enable after moving either one. Updating a Homebrew symlink in place requires no reconfiguration.
+- Run `codexx bridge disable` before uninstalling. This removes the agent and launcher, clears the matching login variable and records an opt-out in the same support directory. Existing apps retain their environment until they quit.
+- Editors can set `CODEXX_AUTO_BRIDGE=1` for interactive launches to request registration. Explicit disable takes precedence until the next manual enable. Ordinary terminal launches do not install a login agent by default.
 
 ## Integration
 
 Editors can launch `codexx` directly in a PTY with their usual Codex options. Omit any existing `--remote`, `--no-daemon` or independent daemon startup logic. The wrapper supplies the current directory unless you set `-C` or `--cd`. It preserves the terminal, signals and CLI exit status through exec.
 
-`codexx bridge socket` prints the active Unix socket path for local WebSocket clients. It and `bridge status` never start the app. Rediscover the path after every Desktop restart. A missing or ambiguous bridge fails explicitly. Use ordinary `codex` for a standalone session. Management and batch commands such as `codexx login`, `codexx exec`, and `codexx --version` run the official CLI directly.
+`codexx bridge socket` prints the active Unix socket path for local WebSocket clients. It and `bridge status` never start the app. Rediscover the path after every Desktop restart. When Desktop is already running without a bridge, interactive launches use the local CLI and print a notice. These sessions lack Desktop sharing. Finish any work, quit Desktop and run `codexx` to restore sharing. The explicit bridge commands never switch to the local CLI. They exit with status 2 for an already running unbridged Desktop. Multiple active bridges remain an error. Management and batch commands such as `codexx login`, `codexx exec`, and `codexx --version` run the official CLI directly.
 
 Set `CODEXX_APP` to an alternate .app path before launch. Default search order is /Applications/ChatGPT.app then /Applications/Codex.app. Use the same absolute `CODEX_HOME` across clients.
 

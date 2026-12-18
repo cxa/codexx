@@ -33,11 +33,17 @@ func serverArgs(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		flag, _, inline := strings.Cut(args[i], "=")
 		switch flag {
-		case "-c", "--config", "--enable", "--disable", "--code-mode-host", "--startup-client-info", "--cloud-skills-snapshot":
+		case "--plugin-mcp-launch-cwd", "--mcp-launch-cwd":
+			// Desktop 0.179 passes plugin/server, tool/executable and cwd.
+			if inline || i+3 >= len(args) {
+				return false
+			}
+			i += 3
+		case "-c", "--config", "--log-dir", "--enable", "--disable", "--code-mode-host", "--startup-client-info", "--cloud-skills-snapshot":
 			if !inline {
 				i++
 			}
-		case "--help", "-h", "-V", "--version", "--listen", "--stdio", "--print-startup-config":
+		case "--startup-sign-out", "--startup-oauth", "--help", "-h", "-V", "--version", "--listen", "--stdio", "--print-startup-config":
 			return false
 		case "app-server":
 			if server {
@@ -56,6 +62,11 @@ func serverArgs(args []string) bool {
 // Short paths stay within Darwin's sockaddr_un limit. Check ownership
 // of both the private discovery directory and the real socket.
 func root() string {
+	hash := sha256.Sum256([]byte(codexHome()))
+	return fmt.Sprintf("/tmp/codexx-%d-%x", os.Getuid(), hash[:6])
+}
+
+func codexHome() string {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		home = filepath.Join(os.Getenv("HOME"), ".codex")
@@ -66,8 +77,21 @@ func root() string {
 	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(home)); err == nil {
 		home = filepath.Join(parent, filepath.Base(home))
 	}
-	hash := sha256.Sum256([]byte(home))
-	return fmt.Sprintf("/tmp/codexx-%d-%x", os.Getuid(), hash[:6])
+	return home
+}
+
+func ensureLocalServer(cli string) error {
+	sock := filepath.Join(codexHome(), "app-server-control", "app-server-control.sock")
+	if ws, err := connect(sock); err == nil {
+		ws.Close()
+		return nil
+	}
+	cmd := exec.Command(cli, "app-server", "daemon", "start")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("start local Codex daemon: %w", err)
+	}
+	return nil
 }
 
 func private(path string, kind os.FileMode) error {
